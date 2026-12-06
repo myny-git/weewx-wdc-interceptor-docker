@@ -5,8 +5,8 @@ listener. Forked from [Daveiano's container](https://github.com/Daveiano/weewx-w
 
 | Component | Version / source revision |
 | --- | --- |
-| Python | 3.11, Debian Bookworm |
-| WeeWX | 5.5.2 |
+| Python | 3.11, Debian Bookworm (Pillow 13.0.0) |
+| WeeWX | 5.6.0 |
 | Weather Data Center | 3.5.1 |
 | Interceptor (`tfilo`) | 1.0.1 |
 | Forecast | 5.4 |
@@ -51,6 +51,43 @@ modules with other names and existing skin files are kept. Installers run only
 when building the image, so restarting does not re-enable disabled services or
 inject default credentials into your existing configuration.
 
+## Website permissions and a separate web server
+
+The generated website is meant to be served by a separate container, such as
+the official Nginx image with `public_html` mounted read-only. Nginx workers
+run as an unprivileged user (UID 101), so reports must be readable by other
+users: files `0644` and directories `0755`.
+
+The container uses two umasks:
+
+| Phase | Umask | Creates |
+| --- | --- | --- |
+| Startup (`bootstrap.py`) | `077`, fixed | `weewx.conf`, WDC `skin.conf`, backups, migration state, restored skins and modules |
+| `weewxd` | `WEEWX_UMASK`, default `022` | Reports, plots and copied website assets; new SQLite databases |
+
+`weewxd` never writes the configuration, backups or state, so credentials in
+`weewx.conf` stay `0600`. The website and new SQLite databases are created
+readable for other users. Do not mount the archive into the web server.
+
+`WEEWX_UMASK` accepts three or four octal digits, for example `022` (default)
+or `027`. Startup fails before changing anything if the value would remove
+owner permissions or create world-writable files. `027` makes reports readable
+only for the owner's group (root), which a separate Nginx container cannot read.
+
+Release 5.5.2 ran `weewxd` with umask `077`, leaving `0600` reports and `0700`
+directories. WeeWX rewrites some files in place, so those keep their old mode.
+At every start the container therefore adds the read permissions allowed by
+`WEEWX_UMASK` to existing report files and directories. This repair:
+
+- only covers the report directories (`HTML_ROOT`) that WeeWX itself resolves;
+- only adds read and directory search permissions, never removes any;
+- skips symlinks and hard-linked files;
+- refuses a report directory that is, or contains, the station, data, archive,
+  skin or module directory.
+
+No manual `chmod` is needed after upgrading. If you already ran
+`chmod -R a+rX` on the website directory, nothing else changes.
+
 ## Upgrade an existing Synology installation
 
 1. **Inventory the running container before replacing it.** Check the actual
@@ -93,11 +130,11 @@ inject default credentials into your existing configuration.
 
 5. **Build or publish the new image.** GitHub's manual `Docker Image CI` workflow
    tests the production image and publishes that exact image under the supplied
-   version tag, for example `mynygit/weewxv5_docker:5.5.2`. A Git push alone does
+   version tag, for example `mynygit/weewxv5_docker:5.6.0`. A Git push alone does
    not publish a Docker Hub image. Alternatively build locally:
 
    ```bash
-   docker build -t mynygit/weewxv5_docker:5.5.2 .
+   docker build -t mynygit/weewxv5_docker:5.6.0 .
    ```
 
 6. **Change only the image tag in your existing Compose project** after the tests
@@ -114,6 +151,34 @@ inject default credentials into your existing configuration.
 **Never run `docker compose down -v`, delete the existing data directories, or
 change volume names as part of this upgrade.** This repository does not access
 or upgrade the NAS automatically.
+
+### From 5.5.2 to 5.6.0
+
+Follow the steps above; only the image tag changes. Nginx and its read-only
+mount stay as they are. On its first start, 5.6.0:
+
+- backs up `weewx.conf` and both SQLite databases to `data/backups/<timestamp>/`;
+- changes only `version = 5.6.0` in `weewx.conf`. `weectl station upgrade`
+  does not add the new optional `[Station] season_type`; the default,
+  meteorological seasons, applies;
+- makes the existing website readable (see
+  [Website permissions](#website-permissions-and-a-separate-web-server)).
+  No manual `chmod` is needed;
+- leaves the database schema and Forecast 5.4 tables unchanged.
+
+Check afterwards:
+
+```bash
+docker logs weewx_bresser 2>&1 | grep -E 'umask|readable|backup'
+docker exec weewx_bresser_web sh -c 'ls -ln /usr/share/nginx/html | head'
+curl -sI http://<nas>:8014/ | head -1   # expect HTTP/1.1 200 OK
+```
+
+**Rollback to 5.5.2** needs no database restore: 5.6.0 changes neither the
+schema nor the Forecast tables. Stop 5.6.0 and start the retained 5.5.2 image
+on the same mounts. It backs up the configuration again and sets `version` back
+to 5.5.2. It will again create `0600` reports, so Nginx returns 403 for new
+files until you upgrade again.
 
 ## Configuration and Forecast migration
 
@@ -172,6 +237,12 @@ Station environment variables `LAT`, `LON`, `ALTITUDE`, `LOCATION` and
 `STATION_URL` apply only when creating a new configuration. `TZ=Europe/Brussels`
 sets the timezone. Existing configuration takes precedence.
 
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TZ` | UTC | Container timezone |
+| `WEEWX_UMASK` | `022` | Umask of `weewxd`, which creates the website and new databases. See [Website permissions](#website-permissions-and-a-separate-web-server) |
+| `WEEWX_EXTERNAL_DB_BACKUP_CONFIRMED` | unset | Set to `1` after backing up an external Forecast database |
+
 ## Validation and publishing
 
 ```bash
@@ -180,10 +251,23 @@ docker run --rm --entrypoint python \
   --mount "type=bind,source=$PWD/tests,target=/tests,readonly" \
   weewx-test:ci -m unittest discover -s /tests -v
 bash tests/smoke.sh weewx-test:ci
+bash tests/integration.sh weewx-test:ci
+bash tests/integration.sh weewx-test:ci mynygit/weewxv5_docker:5.5.2
 ```
 
+`tests/integration.sh` sends simulated Bresser uploads to the Interceptor and
+waits until `weewxd` itself archives records and generates the website. It
+checks report permissions after repeated generation, a restart and container
+recreation, keeps configuration and backups private, and fetches pages through
+a separate `nginx:stable` container (`NGINX_IMAGE`) whose non-root workers use
+a read-only bind mount. With a second image it first runs the station on that
+release, then upgrades the same mounts and checks that the old records remain.
+Each run takes about five minutes. It needs Linux file permissions, such as on
+a Linux host or GitHub's Ubuntu runner, not a Windows bind mount.
+
 GitHub runs ShellCheck, Hadolint, Python syntax checks, database migration tests,
-container replacement and full backup/restore checks. Tests use the Dockerfile's
+container replacement, full backup/restore, the integration test and the upgrade
+from the published 5.5.2 image. Tests use the Dockerfile's
 real version defaults. Docker Hub publication and GitHub releases remain manual;
 both depend on the reusable validation workflow. Publish a new tag for each
-image revision, such as `5.5.2-1`, so previous images remain available.
+image revision, such as `5.6.0-1`, so previous images remain available.

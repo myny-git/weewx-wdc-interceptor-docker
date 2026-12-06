@@ -1,6 +1,6 @@
 FROM python:3.11-slim-bookworm
 
-ARG WEEWX_VERSION="5.5.2"
+ARG WEEWX_VERSION="5.6.0"
 ARG WDC_VERSION="v3.5.1"
 ARG WEEWX_FORECAST_VERSION="5.4"
 ARG INTERCEPTOR_VERSION="v1.0.1"
@@ -15,7 +15,7 @@ ARG WEEWX_UID=2749
 
 LABEL org.opencontainers.image.title="WeeWX with WDC + Interceptor" \
     org.opencontainers.image.version="${WEEWX_VERSION}" \
-    org.opencontainers.image.description="WeeWX ${WEEWX_VERSION}, WDC ${WDC_VERSION}, Interceptor ${INTERCEPTOR_VERSION}, Forecast ${WEEWX_FORECAST_VERSION}, MQTT, XAggs and GTS" \
+    org.opencontainers.image.description="WeeWX ${WEEWX_VERSION}, WDC ${WDC_VERSION}, Interceptor ${INTERCEPTOR_VERSION}, Forecast ${WEEWX_FORECAST_VERSION}, MQTT, XAggs, GTS and XCumulative" \
     org.opencontainers.image.authors="David Baetge <david.baetge@gmail.com>, Kris Myny" \
     org.opencontainers.image.source="https://github.com/myny-git/weewx-wdc-interceptor-docker" \
     org.opencontainers.image.licenses="GPL-3.0-or-later"
@@ -24,6 +24,7 @@ ENV WEEWX_HOME="/home/weewx-data" \
     WEEWX_VERSION=${WEEWX_VERSION} \
     WDC_VERSION=${WDC_VERSION} \
     WEEWX_FORECAST_VERSION=${WEEWX_FORECAST_VERSION} \
+    WEEWX_UMASK=022 \
     PATH="/opt/weewx-venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

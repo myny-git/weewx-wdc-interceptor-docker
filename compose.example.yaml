@@ -1,9 +1,11 @@
 services:
   weewx-python:
     container_name: weewx_bresser
-    image: mynygit/weewxv5_docker:5.5.2
+    image: mynygit/weewxv5_docker:5.6.0
     environment:
       TZ: Europe/Brussels
+      # Umask of weewxd: 022 (default) lets the separate Nginx read the website.
+      WEEWX_UMASK: "022"
     ports:
       - "3010:9877"
     volumes:

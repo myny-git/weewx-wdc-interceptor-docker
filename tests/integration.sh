@@ -1,0 +1,269 @@
+#!/bin/bash
+# End-to-end station test with real containers:
+#   simulated Bresser uploads -> Interceptor -> archive records -> reports
+#   -> a separate, non-root Nginx serving them from a read-only bind mount.
+# With OLD_IMAGE, the station is first created and run by that image, then
+# upgraded in place, as on the production NAS.
+# Usage: tests/integration.sh IMAGE [OLD_IMAGE]
+# This test owns every container and directory it removes.
+set -Eeuo pipefail
+trap 'echo "::error file=tests/integration.sh,line=$LINENO::Integration test failed" >&2' ERR
+image=${1:?Usage: $0 IMAGE [OLD_IMAGE]}
+old_image=${2:-}
+nginx_image=${NGINX_IMAGE:-nginx:stable}
+prefix="weewx-it-${RANDOM}-$$"
+station="$prefix-station"
+web="$prefix-web"
+secret="it-secret-${RANDOM}${RANDOM}"
+test_dir=$(mktemp -d)
+cleanup() {
+    result=$?
+    trap - EXIT
+    if [[ "$result" != 0 ]]; then
+        docker logs --tail 80 "$station" || true
+        docker logs --tail 20 "$web" || true
+    fi
+    docker rm -fv "$station" "$web" >/dev/null 2>&1 || true
+    # The station runs as root: regain ownership before removing the test directory.
+    docker run --rm --user 0:0 --entrypoint chown \
+        --mount "type=bind,source=$test_dir,target=/test" \
+        "$image" -Rh "$(id -u):$(id -g)" /test >/dev/null 2>&1 || true
+    rm -rf -- "$test_dir"
+    exit "$result"
+}
+trap cleanup EXIT
+mkdir -p "$test_dir/data" "$test_dir/archive" "$test_dir/html"
+chmod 0755 "$test_dir/html"
+
+log() { echo "[integration] $*"; }
+
+# Inspect the bind mounts as root, read-only, without touching their modes.
+as_root() {
+    docker run --rm -i --user 0:0 --entrypoint "$1" \
+        --mount "type=bind,source=$test_dir,target=/test,readonly" "$image" "${@:2}"
+}
+
+start_station() {
+    docker run -d --name "$station" --health-interval 2s --health-start-period 2s \
+        --mount "type=bind,source=$test_dir/data,target=/home/weewx-data/data" \
+        --mount "type=bind,source=$test_dir/archive,target=/home/weewx-data/archive" \
+        --mount "type=bind,source=$test_dir/html,target=/home/weewx-data/public_html" \
+        -e TZ=Europe/Brussels "$1" >/dev/null
+    wait_healthy
+}
+
+wait_healthy() {
+    for _attempt in {1..60}; do
+        if [[ $(docker inspect --format '{{.State.Health.Status}}' "$station") == healthy ]]; then
+            return
+        fi
+        sleep 2
+    done
+    echo "Station did not become healthy" >&2
+    return 1
+}
+
+# Short archive interval so report cycles fit in CI; a credential to protect.
+configure_station() {
+    docker exec -i "$station" python - "$secret" <<'PY'
+import sys
+from configobj import ConfigObj
+config = ConfigObj('/home/weewx-data/data/weewx.conf', encoding='utf-8', interpolation=False)
+config['StdArchive']['archive_interval'] = '60'
+config['StdArchive']['archive_delay'] = '5'
+config['StdRESTful']['Wunderground']['password'] = sys.argv[1]
+config.write()
+PY
+    docker restart "$station" >/dev/null
+    wait_healthy
+}
+
+# Bresser WIFI 5-in-1 Pro uploads in the Weather Underground protocol.
+send_packets() {
+    docker exec -i "$station" python - "$1" <<'PY'
+import sys, time, urllib.parse, urllib.request
+for i in range(int(sys.argv[1])):
+    query = urllib.parse.urlencode(dict(
+        ID='IT-STATION', PASSWORD='station-key', action='updateraw', realtime=1, rtfreq=5,
+        dateutc='now', tempf=60 + i % 5, humidity=55, dewptf=44.1, windchillf=60,
+        winddir=200, windspeedmph=3.4, windgustmph=6.1, rainin=0, dailyrainin=0.12,
+        weeklyrainin=0.5, monthlyrainin=1.2, yearlyrainin=10.5, solarradiation=180.5,
+        UV=2, indoortempf=70.2, indoorhumidity=45, baromin=29.95, lowbatt=0,
+        softwaretype='WIFI5in1Pro'))
+    url = 'http://127.0.0.1:9877/weatherstation/updateweatherstation.php?' + query
+    reply = urllib.request.urlopen(url, timeout=10).read()
+    assert reply.strip() == b'success', reply
+    time.sleep(2)
+PY
+}
+
+# Archive rows as "dateTime|outTemp|outHumidity", read through a read-only connection.
+archive_rows() {
+    as_root python - <<'PY'
+import sqlite3
+db = sqlite3.connect('file:/test/archive/weewx.sdb?mode=ro', uri=True)
+for row in db.execute('SELECT dateTime, outTemp, outHumidity FROM archive ORDER BY dateTime'):
+    print('|'.join(map(str, row)))
+PY
+}
+
+# Feed packets until weewxd itself archived a record and regenerated the website.
+wait_for_report_cycle() {
+    local since
+    since=$(date +%s)
+    for _attempt in {1..20}; do
+        send_packets 5
+        if as_root python - "$since" <<'PY'
+import os, sqlite3, sys
+since = int(sys.argv[1])
+db = sqlite3.connect('file:/test/archive/weewx.sdb?mode=ro', uri=True)
+record = db.execute('SELECT dateTime FROM archive WHERE dateTime > ? AND outTemp IS NOT NULL '
+                    'AND outHumidity = 55', (since,)).fetchone()
+index = '/test/html/index.html'
+sys.exit(0 if record and os.path.exists(index) and os.stat(index).st_mtime > record[0] else 1)
+PY
+        then
+            log "Archive record and report generated by weewxd"
+            return
+        fi
+    done
+    echo "No archive record and report after $(( $(date +%s) - since ))s" >&2
+    return 1
+}
+
+check_public_permissions() {
+    local wrong count
+    wrong=$(as_root find /test/html \( \( -type f ! -perm 0644 \) -o \( -type d ! -perm 0755 \) \) \
+        -printf '%m %u:%g %p\n')
+    count=$(as_root find /test/html -type f -printf x | wc -c)
+    if [[ -n "$wrong" ]]; then
+        printf 'Report files with unexpected permissions:\n%s\n' "$wrong" >&2
+        return 1
+    fi
+    [[ "$count" -gt 20 ]]
+    log "$count report files are 0644, directories 0755"
+}
+
+check_private_files() {
+    [[ $(as_root stat -c %a /test/data/weewx.conf) == 600 ]]
+    [[ $(as_root stat -c %a /test/data/.container-state.json) == 600 ]]
+    [[ $(docker exec "$station" stat -c %a /home/weewx-data/weewx.conf) == 600 ]]
+    if [[ -d "$test_dir/data/backups" ]]; then
+        [[ -z $(as_root find /test/data/backups \( \( -type d ! -perm 0700 \) -o \( -type f ! -perm 0600 \) \) -print) ]]
+    fi
+    as_root grep -q "$secret" /test/data/weewx.conf
+    if as_root grep -rlF "$secret" /test/html; then
+        echo "Credential leaked into the public website" >&2
+        return 1
+    fi
+    log "Configuration, state and backups remain private"
+}
+
+start_web() {
+    docker run -d --name "$web" \
+        --mount "type=bind,source=$test_dir/html,target=/usr/share/nginx/html,readonly" \
+        "$nginx_image" >/dev/null
+    [[ $(docker inspect --format '{{range .Mounts}}{{.RW}}{{end}}' "$web") == false ]]
+}
+
+# Fetch pages through Nginx; every worker must run as a non-root user.
+check_http() {
+    local uids css js
+    uids=$(docker exec "$web" sh -c 'for d in /proc/[0-9]*; do
+        if tr "\0" " " < "$d/cmdline" 2>/dev/null | grep -q "^nginx: worker process"; then
+            sed -n "s/^Uid:[[:space:]]*\([0-9]*\).*/\1/p" "$d/status"
+        fi
+    done')
+    [[ -n "$uids" ]]
+    if grep -qx 0 <<<"$uids"; then
+        echo "An Nginx worker runs as root" >&2
+        return 1
+    fi
+    css=$(as_root find /test/html -name '*.css' -printf '%P\n' -quit)
+    js=$(as_root find /test/html -name '*.js' -printf '%P\n' -quit)
+    [[ -n "$css" && -n "$js" ]]
+    docker run --rm -i --network "container:$web" --entrypoint python "$image" - \
+        index.html "$css" "$js" <<'PY'
+import sys, time, urllib.error, urllib.request
+for path in sys.argv[1:]:
+    for attempt in range(20):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1/' + path, timeout=10) as reply:
+                assert reply.status == 200 and reply.read(), path
+                break
+        except urllib.error.HTTPError as error:
+            sys.exit(f'HTTP {error.code} for {path}')
+        except OSError:
+            time.sleep(0.5)
+    else:
+        sys.exit(f'Nginx did not answer for {path}')
+PY
+    log "Nginx workers (uid $(sort -u <<<"$uids" | tr '\n' ' ')) served index.html, $css and $js with HTTP 200"
+}
+
+if [[ -n "$old_image" ]]; then
+    log "Creating the station with $old_image"
+    start_station "$old_image"
+    configure_station
+    wait_for_report_cycle
+    unreadable=$(as_root find /test/html -type f ! -perm -0004 -printf x | wc -c)
+    log "$old_image left $unreadable report files unreadable for other users"
+    rows_before=$(archive_rows)
+    docker stop --time 60 "$station" >/dev/null
+    docker rm -v "$station" >/dev/null
+    log "Upgrading the same mounts to $image"
+    start_station "$image"
+    startup_log=$(docker logs "$station" 2>&1)
+    grep -q 'Configuration backup' <<<"$startup_log"
+    grep -q 'Verified SQLite backup: archive_sqlite' <<<"$startup_log"
+    # Historical records survive unchanged.
+    rows_after=$(archive_rows)
+    [[ "${rows_after:0:${#rows_before}}" == "$rows_before" ]]
+    as_root grep -q '^ *archive_interval *= *60' /test/data/weewx.conf
+    # The one-time repair makes the old website readable before any new report.
+    check_public_permissions
+    start_web
+    check_http
+else
+    log "Fresh installation with $image"
+    start_station "$image"
+    configure_station
+fi
+
+check_private_files
+wait_for_report_cycle
+check_public_permissions
+[[ -n $(docker ps -q --filter "name=^$web\$") ]] || start_web
+check_http
+index_before=$(as_root stat -c '%i %Y' /test/html/index.html)
+
+log "Repeated report generation"
+wait_for_report_cycle
+[[ $(as_root stat -c '%i %Y' /test/html/index.html) != "$index_before" ]]
+check_public_permissions
+check_http
+
+log "Container restart"
+docker restart "$station" >/dev/null
+wait_healthy
+check_public_permissions
+check_private_files
+check_http
+
+log "Container recreation with the original three mounts"
+rows_before=$(archive_rows)
+docker stop --time 60 "$station" >/dev/null
+docker rm -v "$station" >/dev/null
+start_station "$image"
+wait_for_report_cycle
+rows_after=$(archive_rows)
+[[ "${rows_after:0:${#rows_before}}" == "$rows_before" ]]
+check_public_permissions
+check_private_files
+check_http
+as_root python - <<'PY'
+import json
+state = json.load(open('/test/data/.container-state.json'))
+print('[integration] Station state:', state['weewx_version'], state['forecast_version'])
+PY
+log "Passed: $(archive_rows | wc -l) archive records"

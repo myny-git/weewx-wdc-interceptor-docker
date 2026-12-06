@@ -48,6 +48,15 @@ jobs:
             weewx-test:ci -m unittest discover -s /tests -v
       - name: Container start, replacement and full backup/restore
         run: bash tests/smoke.sh weewx-test:ci
+      - name: Packets, reports and non-root Nginx (fresh installation)
+        run: bash tests/integration.sh weewx-test:ci
+      - name: Upgrade from the published 5.5.2 image
+        env:
+          # Pinned digest of mynygit/weewxv5_docker:5.5.2 (runs weewxd with umask 077).
+          OLD_IMAGE: mynygit/weewxv5_docker@sha256:00680f6d4da9b79b1a1b6952aea5ad6137aba32df9712b1c541d74385759b6eb
+        run: |
+          docker pull "$OLD_IMAGE"
+          bash tests/integration.sh weewx-test:ci "$OLD_IMAGE"
       - name: Save the tested image
         run: docker save weewx-test:ci -o /tmp/weewx-image.tar
       - uses: actions/upload-artifact@v7.0.2

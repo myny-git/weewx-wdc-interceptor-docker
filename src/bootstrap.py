@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -25,6 +26,28 @@ import weewx.manager
 import weewx.reportengine
 
 SEED = Path('/opt/weewx-seed')
+DEFAULT_UMASK = '022'
+
+
+def runtime_umask():
+    """Validate WEEWX_UMASK, which start.sh applies to weewxd after this script.
+
+    Bootstrap itself keeps umask 077: it writes configuration, backups and state
+    that can contain credentials. weewxd only creates reports and databases, so
+    it uses a umask that lets a separate web server read the generated website.
+    """
+    value = os.environ.get('WEEWX_UMASK') or DEFAULT_UMASK
+    if not re.fullmatch(r'0?[0-7]{3}', value):
+        raise RuntimeError(f'WEEWX_UMASK must be an octal umask such as 022, not {value!r}')
+    mask = int(value, 8)
+    if mask & 0o700:
+        raise RuntimeError(f'WEEWX_UMASK={value} would remove permissions for the owner')
+    if not mask & 0o002:
+        raise RuntimeError(f'WEEWX_UMASK={value} would make reports world-writable; use 022 or 027')
+    if mask & 0o004:
+        print(f'[WARN] WEEWX_UMASK={value}: a web server running as another user can read '
+              'generated reports only through group permissions', flush=True)
+    return mask
 
 
 def atomic_copy(source, destination):
@@ -174,7 +197,81 @@ def validate_imports(config):
                 raise RuntimeError(f'{dotted_name} needs WeeWX 5.5 stop_event support')
 
 
+def report_directories(config):
+    """Return the HTML_ROOT directories exactly as WeeWX's generators resolve them."""
+    root = Path(config['WEEWX_ROOT'])
+    default = config['StdReport'].get('HTML_ROOT', 'public_html')
+    directories = {root / default}
+    for report in config['StdReport'].sections:
+        if report == 'Defaults':
+            continue
+        try:
+            skin_dict = weewx.reportengine.build_skin_dict(config, report)
+        except Exception as error:
+            print(f'[WARN] Skipping report {report} for permission repair: {error}', flush=True)
+            continue
+        directories.add(root / skin_dict.get('HTML_ROOT', default))
+    return directories
+
+
+def repair_report_permissions(config, mask, protected):
+    """Make public report trees readable as weewxd would now create them.
+
+    Releases using umask 077 for weewxd left 0600 files and 0700 directories.
+    WeeWX later rewrites such files in place, so they keep their mode. Only read
+    (and directory search) bits allowed by the runtime umask are added: nothing
+    is removed, symlinks and hard-linked files are skipped, and a report root
+    that contains station data, configuration or code is refused.
+    """
+    file_bits = 0o444 & ~mask
+    directory_bits = 0o555 & ~mask
+    for directory in sorted({path.resolve() for path in report_directories(config)}):
+        if not directory.is_dir():
+            continue
+        if any(path == directory or path.is_relative_to(directory) for path in protected):
+            print(f'[WARN] Not changing permissions in {directory}: it contains station data',
+                  flush=True)
+            continue
+        changed = 0
+        try:
+            for current, _, files in os.walk(directory):
+                for path in (current, *(os.path.join(current, name) for name in files)):
+                    try:
+                        # Open only directories and regular files, never following a
+                        # symlink, then check and change exactly the opened entry.
+                        before = os.lstat(path)
+                        if not (stat.S_ISDIR(before.st_mode) or stat.S_ISREG(before.st_mode)):
+                            continue
+                        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except OSError:
+                        continue  # removed or replaced meanwhile
+                    try:
+                        status = os.fstat(fd)
+                        if (status.st_dev, status.st_ino) != (before.st_dev, before.st_ino):
+                            continue
+                        if stat.S_ISDIR(status.st_mode):
+                            bits = directory_bits
+                        elif stat.S_ISREG(status.st_mode) and status.st_nlink == 1:
+                            bits = file_bits
+                        else:
+                            continue
+                        mode = stat.S_IMODE(status.st_mode)
+                        if mode | bits != mode:
+                            os.fchmod(fd, mode | bits)
+                            changed += 1
+                    finally:
+                        os.close(fd)
+        except OSError as error:
+            # A filesystem without chmod support must not stop the station.
+            print(f'[WARN] Could not repair report permissions in {directory}: {error}',
+                  flush=True)
+        if changed:
+            print(f'[INFO] Made {changed} report files and directories readable in {directory}',
+                  flush=True)
+
+
 def main():
+    mask = runtime_umask()
     home = Path(os.environ['WEEWX_HOME'])
     data = home / 'data'
     data.mkdir(parents=True, exist_ok=True)
@@ -237,6 +334,10 @@ def main():
     if (data / 'skin.conf').exists():
         atomic_copy(data / 'skin.conf', skin)
     validate_imports(config)
+    sqlite_root = config.get('DatabaseTypes', {}).get('SQLite', {}).get('SQLITE_ROOT', 'archive')
+    repair_report_permissions(config, mask, [
+        home.resolve(), data.resolve(), (home / sqlite_root).resolve(),
+        Path(roots['USER_DIR']).resolve(), Path(roots['SKIN_DIR']).resolve()])
     if not persistent.exists() or runtime.read_bytes() != persistent.read_bytes():
         atomic_copy(runtime, persistent)
     if not (data / 'skin.conf').exists():

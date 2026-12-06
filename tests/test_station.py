@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,18 @@ import weecfg
 import weewx.manager
 
 BOOTSTRAP = '/usr/local/lib/weewx-container/bootstrap.py'
+START = '/usr/local/lib/weewx-container/start.sh'
+
+
+def mode(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def tree_modes(root):
+    """Modes of every real file and directory below root, including root."""
+    root = Path(root)
+    return {str(p.relative_to(root)): mode(p) for p in (root, *root.rglob('*'))
+            if not p.is_symlink()}
 
 
 class StationTests(unittest.TestCase):
@@ -33,8 +46,9 @@ class StationTests(unittest.TestCase):
                         LAT='51.1', LON='4.2', TZ='Europe/Brussels')
 
     def bootstrap(self, success=True):
+        # start.sh runs bootstrap with umask 077; mirror it so file modes are realistic.
         result = subprocess.run([sys.executable, BOOTSTRAP], env=self.env,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, umask=0o077)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -204,6 +218,169 @@ class StationTests(unittest.TestCase):
         index = self.home / 'public_html/index.html'
         self.assertTrue(index.exists(), result.stdout + result.stderr)
         self.assertGreater(index.stat().st_size, 1000)
+
+    def add_weather_records(self, ages=(600, 300, 0)):
+        _, config = weecfg.read_config(str(self.home / 'weewx.conf'))
+        now = int(time.time()) // 300 * 300
+        with weewx.manager.open_manager_with_config(config, 'wx_binding', initialize=True) as db:
+            for age in ages:
+                db.addRecord(dict(dateTime=now-age, usUnits=1, interval=5,
+                                  outTemp=68.0, outHumidity=50.0, barometer=29.92,
+                                  windSpeed=3.0, windDir=180.0, rain=0.0))
+
+    def run_reports(self, umask):
+        result = subprocess.run(['weectl', 'report', 'run', '--config',
+                                 str(self.home / 'weewx.conf')],
+                                capture_output=True, text=True, timeout=120, umask=umask)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reports_generated_with_runtime_umask_stay_public(self):
+        """Generate real WDC and Seasons reports (Cheetah, Copy and Image generators)."""
+        self.bootstrap()
+        config = self.config_obj()
+        config['StdReport']['SeasonsReport']['enable'] = 'true'
+        config.write()
+        self.bootstrap()
+        self.add_weather_records()
+        # Restored skin sources are private; copied website assets must not inherit that.
+        self.assertEqual(mode(self.home / 'skins/weewx-wdc/dist/main.js'), 0o600)
+        html = self.home / 'public_html'
+        for _ in range(2):
+            self.run_reports(0o022)
+            modes = tree_modes(html)
+            self.assertIn('index.html', modes)
+            self.assertTrue(any(name.endswith('.png') for name in modes), 'no plots')
+            self.assertTrue(any(name.endswith('.js') for name in modes), 'no assets')
+            wrong = {name: oct(value) for name, value in modes.items()
+                     if value != (0o755 if (html / name).is_dir() else 0o644)}
+            self.assertEqual(wrong, {})
+        self.assertEqual(mode(self.config), 0o600)
+        self.assertEqual(mode(self.home / 'weewx.conf'), 0o600)
+
+    def test_private_reports_from_older_release_are_repaired(self):
+        self.bootstrap()
+        html = self.home / 'public_html'
+        (html / 'dist').mkdir(parents=True)
+        (html / 'index.html').write_text('<html>public</html>')
+        (html / 'dist/main.js').write_text('// public')
+        (html / 'shared.html').write_text('kept group-writable')
+        outside = self.home / 'outside-secret'
+        outside.write_text('secret')
+        (html / 'link-to-secret').symlink_to(outside)
+        (html / 'hardlinked.conf').hardlink_to(self.config)
+        # The 5.5.2 release ran weewxd with umask 077.
+        for path in (html, html / 'dist'):
+            path.chmod(0o700)
+        for path in (html / 'index.html', html / 'dist/main.js', outside, self.config):
+            path.chmod(0o600)
+        (html / 'shared.html').chmod(0o664)
+        protected = {path: mode(path) for path in (
+            self.data / '.container-state.json', self.data / 'skin.conf',
+            self.home / 'weewx.conf', self.home / 'skins/weewx-wdc/skin.conf')}
+        result = self.bootstrap()
+        self.assertIn('readable', result.stdout)
+        self.assertEqual(mode(html), 0o755)
+        self.assertEqual(mode(html / 'dist'), 0o755)
+        self.assertEqual(mode(html / 'index.html'), 0o644)
+        self.assertEqual(mode(html / 'dist/main.js'), 0o644)
+        self.assertEqual(mode(html / 'shared.html'), 0o664)
+        # Neither symlinks nor hard links lead outside the website.
+        self.assertEqual(mode(outside), 0o600)
+        self.assertEqual(mode(self.config), 0o600)
+        self.assertEqual(protected, {path: mode(path) for path in protected})
+        # Idempotent: a repeated start changes nothing.
+        self.assertNotIn('readable', self.bootstrap().stdout)
+
+    def test_repair_follows_restrictive_umask(self):
+        self.bootstrap()
+        html = self.home / 'public_html'
+        html.mkdir()
+        html.chmod(0o700)
+        (html / 'index.html').write_text('x')
+        (html / 'index.html').chmod(0o600)
+        self.env['WEEWX_UMASK'] = '027'
+        self.assertIn('group permissions', self.bootstrap().stdout)
+        self.assertEqual(mode(html), 0o750)
+        self.assertEqual(mode(html / 'index.html'), 0o640)
+        self.env['WEEWX_UMASK'] = '077'
+        (html / 'index.html').chmod(0o600)
+        self.bootstrap()
+        self.assertEqual(mode(html / 'index.html'), 0o600)
+
+    def test_repair_refuses_report_roots_containing_station_data(self):
+        self.bootstrap()
+        secret = self.home / 'private.txt'
+        secret.write_text('secret')
+        secret.chmod(0o600)
+        for html_root in ('.', 'data', 'skins', '/'):
+            with self.subTest(html_root=html_root):
+                config = self.config_obj()
+                config['StdReport']['WdcReport']['HTML_ROOT'] = html_root
+                config.write()
+                result = self.bootstrap()
+                self.assertIn('Not changing permissions', result.stdout)
+                self.assertEqual(mode(secret), 0o600)
+                self.assertEqual(mode(self.config), 0o600)
+                self.assertEqual(mode(self.data / '.container-state.json'), 0o600)
+
+    def test_invalid_umask_is_rejected_before_any_change(self):
+        for value in ('abc', '22', '00022', '000', '020', '0777', '700', '0o22', '022 ', '-022'):
+            with self.subTest(value=value):
+                self.env['WEEWX_UMASK'] = value
+                result = self.bootstrap(success=False)
+                self.assertIn('WEEWX_UMASK', result.stderr)
+                self.assertEqual(list(self.home.iterdir()), [])
+        for value in ('', '022', '0022', '002', '027'):
+            with self.subTest(value=value):
+                self.env['WEEWX_UMASK'] = value
+                self.bootstrap()
+
+    def test_entrypoint_launches_weewxd_with_runtime_umask(self):
+        """Run the real start.sh with a stand-in weewxd that reports its umask."""
+        fake = self.home / 'fake-bin'
+        fake.mkdir()
+        (fake / 'weewxd').write_text('#!/bin/sh\necho "weewxd-umask=$(umask)"\n')
+        (fake / 'weewxd').chmod(0o755)
+        self.env['PATH'] = f'{fake}:{self.env["PATH"]}'
+        before = set(subprocess.run(['pgrep', 'syslogd'], capture_output=True,
+                                    text=True).stdout.split())
+
+        def start(value):
+            self.env['WEEWX_UMASK'] = value
+            with tempfile.TemporaryFile('w+') as output:
+                # A file, not a pipe: start.sh leaves syslogd running in the background.
+                code = subprocess.call([START], env=self.env, stdout=output,
+                                       stderr=subprocess.STDOUT, umask=0o022)
+                output.seek(0)
+                return code, output.read()
+        try:
+            code, output = start('027')
+            self.assertEqual(code, 0, output)
+            self.assertIn('weewxd-umask=0027', output)
+            self.assertEqual(mode(self.config), 0o600)
+            self.assertEqual(mode(self.data / '.container-state.json'), 0o600)
+            code, output = start('')
+            self.assertIn('weewxd-umask=0022', output)
+            code, output = start('000')
+            self.assertNotEqual(code, 0)
+            self.assertNotIn('weewxd-umask', output)
+        finally:
+            after = set(subprocess.run(['pgrep', 'syslogd'], capture_output=True,
+                                       text=True).stdout.split())
+            for pid in after - before:
+                subprocess.run(['kill', pid], check=False)
+
+    def test_credentials_stay_private_after_upgrade(self):
+        self.legacy()
+        result = self.bootstrap()
+        self.assertIn('Configuration backup', result.stdout)
+        for path in (self.config, self.home / 'weewx.conf', self.data / '.container-state.json'):
+            self.assertEqual(mode(path), 0o600, path)
+        backups = self.data / 'backups'
+        for name, value in tree_modes(backups).items():
+            expected = 0o700 if (backups / name).is_dir() else 0o600
+            self.assertEqual(value, expected, name)
+        self.assertIn('test-password', (next(backups.iterdir()) / 'weewx.conf').read_text())
 
     def test_mqtt_extension_connects_and_publishes_with_pinned_paho(self):
         self.bootstrap()
